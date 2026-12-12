@@ -1,13 +1,15 @@
 #include "MqttGateway.h"
 
-#ifdef __AVR__
-#include <avr/wdt.h>
-#endif
-
-// Odstep miedzy kolejnymi probami polaczenia z brokerem.
-static const unsigned long RECONNECT_INTERVAL_MS = 10000;
-// Ile maksymalnie czekac na fizyczny link (W5200/W5500) po inicjalizacji.
-static const unsigned long LINK_WAIT_MS = 5000;
+// Domyslne odstepy miedzy probami polaczenia z brokerem. Po kazdej nieudanej
+// probie odstep jest podwajany (10 s, 20 s, 40 s, ... az do 5 min), a po
+// udanym polaczeniu wraca do minimum.
+static const unsigned long DEFAULT_MIN_RECONNECT_MS = 10000;
+static const unsigned long DEFAULT_MAX_RECONNECT_MS = 300000;
+// Ile maksymalnie czekac na fizyczny link (W5200/W5500) przy starcie.
+static const unsigned long LINK_WAIT_MS = 3000;
+// Ile sekund czekac na odpowiedz brokera (CONNACK). Domyslnie PubSubClient
+// czeka 15 s, przez co przyciski nie reagowaly w tym czasie.
+static const uint16_t MQTT_SOCKET_TIMEOUT_S = 3;
 
 MqttGateway::MqttGateway(InternetProps internetProps,
                          MqttProps mqttProps,
@@ -23,8 +25,9 @@ MqttGateway::MqttGateway(InternetProps internetProps,
   this->mqttClient = mqttClient;
   this->lastRetry = millis();
   this->lastTemperatureRead = millis();
-  this->failedAttempts = 0;
-  this->rebootAfterFailedAttempts = 10;
+  this->minReconnectDelay = DEFAULT_MIN_RECONNECT_MS;
+  this->maxReconnectDelay = DEFAULT_MAX_RECONNECT_MS;
+  this->reconnectDelay = DEFAULT_MIN_RECONNECT_MS;
   this->debouncers = new LinkedList<DebouncerPin>();
   this->tempSensors = new LinkedList<DS18B20Temp>();
 }
@@ -48,26 +51,31 @@ void MqttGateway::setup()
   }
 
   mqttClient->setServer(mqttProps.mqttServer, mqttProps.mqttPort);
+  mqttClient->setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
 
   // Po wlaczeniu zasilania uklad W5x00 bywa gotowy pozniej niz Arduino.
-  // Ethernet.begin() w takim wypadku po cichu nic nie robi, a kazda proba
-  // polaczenia z brokerem konczy sie bledem az do resetu. Dlatego sprawdzamy
-  // wynik i ponawiamy inicjalizacje.
-  for (int attempt = 0; attempt < 5 && !connectToNetwork(); attempt++)
+  // Ethernet.begin() w takim wypadku po cichu nic nie robi, dlatego
+  // sprawdzamy wynik i ponawiamy inicjalizacje (kolejne proby sa tez w loop()).
+  for (int attempt = 0; attempt < 3 && !configureNetwork(); attempt++)
   {
-    delay(1000);
+    delay(500);
   }
 
-  if (!connectToMqtt())
+  // Pierwsze uzgodnienie linku (W5200/W5500) trwa chwile.
+  unsigned long start = millis();
+  while (Ethernet.linkStatus() == LinkOFF && millis() - start < LINK_WAIT_MS)
   {
-    failedAttempts++;
+    delay(100);
   }
-  lastRetry = millis();
+
+  reconnect();
 }
 
-void MqttGateway::setRebootAfterFailedAttempts(uint8_t attempts)
+void MqttGateway::setReconnectInterval(unsigned long minMs, unsigned long maxMs)
 {
-  rebootAfterFailedAttempts = attempts;
+  minReconnectDelay = minMs;
+  maxReconnectDelay = maxMs < minMs ? minMs : maxMs;
+  reconnectDelay = minReconnectDelay;
 }
 
 void MqttGateway::loop()
@@ -76,16 +84,16 @@ void MqttGateway::loop()
   {
     mqttClient->loop();
   }
-  else if (canReconnect())
+  else if (millis() - lastRetry >= reconnectDelay)
   {
-    lastRetry = millis();
     reconnect();
   }
+  // Przyciski i czujniki dzialaja niezaleznie od stanu sieci/brokera.
   buttonsLoop();
   ds18b20Loop();
 }
 
-boolean MqttGateway::connectToNetwork()
+boolean MqttGateway::configureNetwork()
 {
   Serial.println(F("Initializing Ethernet..."));
 
@@ -101,21 +109,9 @@ boolean MqttGateway::connectToNetwork()
     Ethernet.begin(internetProps.mac, internetProps.ip);
   }
 
-  if (Ethernet.hardwareStatus() == EthernetNoHardware)
+  if (!isNetworkConfigured())
   {
-    Serial.println(F("Ethernet chip not found"));
-    return false;
-  }
-
-  // W5100 nie raportuje stanu linku (Unknown), W5200/W5500 tak.
-  unsigned long start = millis();
-  while (Ethernet.linkStatus() == LinkOFF && millis() - start < LINK_WAIT_MS)
-  {
-    delay(100);
-  }
-  if (Ethernet.linkStatus() == LinkOFF)
-  {
-    Serial.println(F("Ethernet cable not connected"));
+    Serial.println(F("Ethernet chip not responding"));
     return false;
   }
 
@@ -124,45 +120,67 @@ boolean MqttGateway::connectToNetwork()
   return true;
 }
 
+boolean MqttGateway::isNetworkConfigured()
+{
+  // Chip nie wykryty przy starcie albo zgubil konfiguracje (np. po spadku
+  // napiecia zresetowal sie sam) - wtedy jego IP nie zgadza sie z naszym.
+  return Ethernet.hardwareStatus() != EthernetNoHardware &&
+         Ethernet.localIP() == internetProps.ip;
+}
+
 void MqttGateway::reconnect()
 {
-  Serial.println(F("MQTT not connected, retrying..."));
+  lastRetry = millis();
 
   // Zwolnij gniazdo po poprzedniej, nieudanej/zerwanej sesji TCP.
   ethernetClient->stop();
 
-  // Jesli uklad Ethernet nie zostal poprawnie zainicjalizowany - sprobuj ponownie.
-  if (Ethernet.hardwareStatus() == EthernetNoHardware)
+  if (!isNetworkConfigured() && !configureNetwork())
   {
-    connectToNetwork();
-  }
-
-  if (connectToMqtt())
-  {
-    failedAttempts = 0;
+    scheduleNextRetry();
     return;
   }
 
-  failedAttempts++;
-  Serial.print(F("Failed attempts: "));
-  Serial.println(failedAttempts);
-
-  if (rebootAfterFailedAttempts > 0 && failedAttempts >= rebootAfterFailedAttempts)
+  // W5100 nie raportuje stanu linku (Unknown), W5200/W5500 tak.
+  if (Ethernet.linkStatus() == LinkOFF)
   {
-    reboot();
+    Serial.println(F("Ethernet cable not connected"));
+    scheduleNextRetry();
+    return;
   }
+
+  if (!connectToMqtt())
+  {
+    scheduleNextRetry();
+    return;
+  }
+
+  reconnectDelay = minReconnectDelay;
+  publishAllStates();
 }
 
-void MqttGateway::reboot()
+void MqttGateway::scheduleNextRetry()
 {
-#ifdef __AVR__
-  Serial.println(F("Too many failed attempts, rebooting..."));
-  Serial.flush();
-  wdt_enable(WDTO_15MS);
-  while (true)
+  Serial.print(F("Next MQTT retry in "));
+  Serial.print(reconnectDelay / 1000);
+  Serial.println(F(" s"));
+
+  unsigned long next = reconnectDelay * 2;
+  reconnectDelay = next > maxReconnectDelay ? maxReconnectDelay : next;
+}
+
+void MqttGateway::publishAllStates()
+{
+  // Po (ponownym) polaczeniu wysylamy aktualny stan przekaznikow, bo zmiany
+  // zrobione przyciskami bez polaczenia nie dotarly do brokera.
+  for (int item = 0; item < mqttItems->size(); item++)
   {
+    MqttItem currentItem = mqttItems->get(item);
+    if (currentItem.deviceType == ON_OFF && currentItem.executivePin > -1)
+    {
+      sendOnOff(currentItem.topicBase, digitalRead(currentItem.executivePin));
+    }
   }
-#endif
 }
 
 void MqttGateway::initRelay(int executivePin)
@@ -346,9 +364,4 @@ void MqttGateway::handleRelay(int executivePin, byte *payload, unsigned int leng
 boolean MqttGateway::canReadTemperature()
 {
   return millis() - lastTemperatureRead > 60000;
-}
-
-boolean MqttGateway::canReconnect()
-{
-  return millis() - lastRetry > RECONNECT_INTERVAL_MS;
 }
