@@ -24,14 +24,18 @@ private:
     PubSubClient *mqttClient;
     unsigned long lastRetry;
     unsigned long lastTemperatureRead;
+    uint8_t failedAttempts;
+    uint8_t rebootAfterFailedAttempts;
 
     void initRelay(int executivePin);
     void setupButton(int buttonPin);
     void handleRelay(int relyNum, byte *payload, unsigned int length);
     String getCmdTopic(String topicBase);
     String getStateTopic(String topicBase);
-    void connectToMqtt();
-    const char *toCharArray(String string);
+    boolean connectToNetwork();
+    boolean connectToMqtt();
+    void reconnect();
+    void reboot();
     boolean canReconnect();
     void buttonsLoop();
     void sendOnOff(String topicBase, int currentState);
@@ -50,6 +54,9 @@ public:
     void setup();
     void callback(char *topic, byte *payload, unsigned int length);
     void loop();
+    // Po tylu kolejnych nieudanych probach polaczenia z brokerem Arduino
+    // zostanie zrestartowane programowo (watchdog). 0 = nigdy nie restartuj.
+    void setRebootAfterFailedAttempts(uint8_t attempts);
 };
 
 #endif
