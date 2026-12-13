@@ -27,6 +27,7 @@ private:
     unsigned long reconnectDelay;
     unsigned long minReconnectDelay;
     unsigned long maxReconnectDelay;
+    String availabilityTopic;
 
     void initRelay(int executivePin);
     void setupButton(int buttonPin);
@@ -59,6 +60,9 @@ public:
     // Odstep miedzy probami polaczenia z brokerem: zaczyna od minMs i podwaja
     // sie po kazdej nieudanej probie az do maxMs. Domyslnie 10 s .. 5 min.
     void setReconnectInterval(unsigned long minMs, unsigned long maxMs);
+    // Temat dostepnosci urzadzenia dla Home Assistanta (availability_topic).
+    // Domyslnie "<deviceName>/availability". Wywolaj przed setup().
+    void setAvailabilityTopic(String topic);
 };
 
 #endif

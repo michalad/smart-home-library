@@ -7,6 +7,9 @@ static const unsigned long DEFAULT_MIN_RECONNECT_MS = 10000;
 static const unsigned long DEFAULT_MAX_RECONNECT_MS = 300000;
 // Ile maksymalnie czekac na fizyczny link (W5200/W5500) przy starcie.
 static const unsigned long LINK_WAIT_MS = 3000;
+// Wartosci zgodne z domyslnymi payload_available / payload_not_available w HA.
+static const char *AVAILABILITY_ONLINE = "online";
+static const char *AVAILABILITY_OFFLINE = "offline";
 // Ile sekund czekac na odpowiedz brokera (CONNACK). Domyslnie PubSubClient
 // czeka 15 s, przez co przyciski nie reagowaly w tym czasie.
 static const uint16_t MQTT_SOCKET_TIMEOUT_S = 3;
@@ -28,6 +31,7 @@ MqttGateway::MqttGateway(InternetProps internetProps,
   this->minReconnectDelay = DEFAULT_MIN_RECONNECT_MS;
   this->maxReconnectDelay = DEFAULT_MAX_RECONNECT_MS;
   this->reconnectDelay = DEFAULT_MIN_RECONNECT_MS;
+  this->availabilityTopic = mqttProps.deviceName + "/availability";
   this->debouncers = new LinkedList<DebouncerPin>();
   this->tempSensors = new LinkedList<DS18B20Temp>();
 }
@@ -76,6 +80,11 @@ void MqttGateway::setReconnectInterval(unsigned long minMs, unsigned long maxMs)
   minReconnectDelay = minMs;
   maxReconnectDelay = maxMs < minMs ? minMs : maxMs;
   reconnectDelay = minReconnectDelay;
+}
+
+void MqttGateway::setAvailabilityTopic(String topic)
+{
+  availabilityTopic = topic;
 }
 
 void MqttGateway::loop()
@@ -157,6 +166,7 @@ void MqttGateway::reconnect()
 
   reconnectDelay = minReconnectDelay;
   publishAllStates();
+  mqttClient->publish(availabilityTopic.c_str(), AVAILABILITY_ONLINE, true);
 }
 
 void MqttGateway::scheduleNextRetry()
@@ -273,7 +283,12 @@ MqttItem MqttGateway::findAssignedItem(const int buttonPin)
 boolean MqttGateway::connectToMqtt()
 {
   Serial.println(F("Connecting to MQTT..."));
-  if (!mqttClient->connect(mqttProps.deviceName.c_str(), mqttProps.mqttUser, mqttProps.mqttPassword))
+  // "Ostatnia wola" (LWT): jesli Arduino zniknie bez rozlaczenia (brak sieci,
+  // brak zasilania, zawieszenie), broker sam opublikuje "offline" po uplywie
+  // keep-alive (~1,5 x 15 s). Komunikat jest retained, wiec HA zobaczy go
+  // takze po wlasnym restarcie.
+  if (!mqttClient->connect(mqttProps.deviceName.c_str(), mqttProps.mqttUser, mqttProps.mqttPassword,
+                           availabilityTopic.c_str(), 1, true, AVAILABILITY_OFFLINE))
   {
     Serial.print(F("failed with state "));
     Serial.println(mqttClient->state());
