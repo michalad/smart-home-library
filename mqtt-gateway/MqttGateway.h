@@ -24,6 +24,8 @@ private:
     PubSubClient *mqttClient;
     unsigned long lastRetry;
     unsigned long lastTemperatureRead;
+    boolean temperatureConversionPending;
+    unsigned long temperatureConversionStart;
     unsigned long reconnectDelay;
     unsigned long minReconnectDelay;
     unsigned long maxReconnectDelay;

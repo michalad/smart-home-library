@@ -10,6 +10,8 @@ static const unsigned long LINK_WAIT_MS = 3000;
 // Wartosci zgodne z domyslnymi payload_available / payload_not_available w HA.
 static const char *AVAILABILITY_ONLINE = "online";
 static const char *AVAILABILITY_OFFLINE = "offline";
+// Maksymalny czas pomiaru DS18B20 (rozdzielczosc 12 bit = 750 ms) + zapas.
+static const unsigned long DS18B20_CONVERSION_MS = 800;
 // Ile sekund czekac na odpowiedz brokera (CONNACK). Domyslnie PubSubClient
 // czeka 15 s, przez co przyciski nie reagowaly w tym czasie.
 static const uint16_t MQTT_SOCKET_TIMEOUT_S = 3;
@@ -28,6 +30,8 @@ MqttGateway::MqttGateway(InternetProps internetProps,
   this->mqttClient = mqttClient;
   this->lastRetry = millis();
   this->lastTemperatureRead = millis();
+  this->temperatureConversionPending = false;
+  this->temperatureConversionStart = 0;
   this->minReconnectDelay = DEFAULT_MIN_RECONNECT_MS;
   this->maxReconnectDelay = DEFAULT_MAX_RECONNECT_MS;
   this->reconnectDelay = DEFAULT_MIN_RECONNECT_MS;
@@ -50,6 +54,8 @@ void MqttGateway::setup()
     {
       DallasTemperature *tempSensor = new DallasTemperature(new OneWire(currentItem.inputPin));
       tempSensor->begin();
+      // requestTemperatures() ma tylko zlecic pomiar, wynik odbieramy pozniej.
+      tempSensor->setWaitForConversion(false);
       tempSensors->add({tempSensor, -127.0f, currentItem.topicBase});
     }
   }
@@ -239,32 +245,54 @@ void MqttGateway::buttonsLoop()
 
 void MqttGateway::ds18b20Loop()
 {
-  if (canReadTemperature())
+  if (tempSensors->size() == 0)
   {
-    for (int index = 0; index < tempSensors->size(); index++)
+    return;
+  }
+
+  // Krok 1: co minute zlec pomiar wszystkim czujnikom naraz (bez czekania).
+  if (!temperatureConversionPending)
+  {
+    if (canReadTemperature())
     {
-      DS18B20Temp temperature = tempSensors->get(index);
-      DallasTemperature *tempSensor = temperature.sensor;
-
-      tempSensor->requestTemperatures();
-      Serial.println("Reading temperature...");
-      float newTemp = tempSensor->getTempCByIndex(0);
-
-      int roundedNewTemp = (int)round(newTemp * 10);
-      int roundedOldTem = (int)round(temperature.lastTemp * 10);
-
-      if (newTemp > -127 && newTemp < 85 && roundedNewTemp != roundedOldTem)
+      for (int index = 0; index < tempSensors->size(); index++)
       {
-        Serial.println("Updating temperature");
-        Serial.println(tempSensor->getTempCByIndex(0), 1);
-        temperature.lastTemp = newTemp;
-        tempSensors->set(index, temperature);
-        sendTemperature(temperature.topicBase, newTemp);
+        tempSensors->get(index).sensor->requestTemperatures();
       }
+      temperatureConversionPending = true;
+      temperatureConversionStart = millis();
+    }
+    return;
+  }
 
-      lastTemperatureRead = millis();
+  // Krok 2: po zakonczeniu konwersji odczytaj wyniki. W miedzyczasie loop()
+  // dziala normalnie (MQTT, przyciski), zamiast stac ~750 ms na czujnik.
+  if (millis() - temperatureConversionStart < DS18B20_CONVERSION_MS)
+  {
+    return;
+  }
+
+  Serial.println(F("Reading temperature..."));
+  for (int index = 0; index < tempSensors->size(); index++)
+  {
+    DS18B20Temp temperature = tempSensors->get(index);
+    float newTemp = temperature.sensor->getTempCByIndex(0);
+
+    int roundedNewTemp = (int)round(newTemp * 10);
+    int roundedOldTem = (int)round(temperature.lastTemp * 10);
+
+    if (newTemp > -127 && newTemp < 85 && roundedNewTemp != roundedOldTem)
+    {
+      Serial.print(F("Updating temperature "));
+      Serial.println(newTemp, 1);
+      temperature.lastTemp = newTemp;
+      tempSensors->set(index, temperature);
+      sendTemperature(temperature.topicBase, newTemp);
     }
   }
+
+  temperatureConversionPending = false;
+  lastTemperatureRead = millis();
 }
 
 MqttItem MqttGateway::findAssignedItem(const int buttonPin)
