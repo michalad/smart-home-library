@@ -376,6 +376,12 @@ void MqttGateway::callback(char *topic, byte *payload, unsigned int length)
       if (String(topic) == getCmdTopic(currentItem.topicBase))
       {
         handleRelay(currentItem.executivePin, payload, length);
+        // Potwierdz faktyczny stan przekaznika. Bez tego po (ponownym) polaczeniu
+        // HA widzi stan sprzed wykonania zapamietanej (retained) komendy.
+        sendOnOff(currentItem.topicBase, digitalRead(currentItem.executivePin));
+        // publish() nadpisuje bufor PubSubClient, w ktorym lezy topic i payload,
+        // dlatego nie wolno ich juz dalej uzywac.
+        break;
       }
     }
   }
